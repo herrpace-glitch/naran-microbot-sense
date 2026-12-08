@@ -1,0 +1,16 @@
+# personal data written by the app
+sense_geraete.json
+sense_config.json
+sense_messwerte_*.csv
+sense_messwerte_*.csv.*
+sense_verlauf_roh_*.txt
+.sense_app.lock
+
+# Python
+__pycache__/
+*.pyc
+venv/
+.venv/
+
+# OS
+.DS_Store

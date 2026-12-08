@@ -1,0 +1,1161 @@
+<!DOCTYPE html>
+<!--
+  MicroBot Sense dashboard (served by sense_app.py)
+
+  A single self-contained page: no build step, no external assets. It polls GET /api/state every
+  3 seconds and renders one "place" per active Sense plus a collapsible settings area. All actions are
+  plain POST requests with a JSON body to /api/... (see the HTTP section in sense_app.py).
+
+  The layout follows the original Naran app: a coloured app bar, big numbers with a word that rates
+  them ("kühl", "angenehm", ...), and a grid of tiles. On top of that sits a verdict bar that answers the
+  one question this app was built for: is everything fine at the weekend house, or do I need to go there?
+
+  UI text is German; code and comments are English.
+-->
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#16AE98">
+<title>Sense</title>
+<style>
+  /* ------------------------------------------------------------------ design tokens */
+  :root {
+    --teal: #16AE98;            /* app bar, as in the original app */
+    --teal-ink: #0B6F61;
+    --bg: #F1F2F2;
+    --card: #FFFFFF;
+    --ink: #1C1F20;
+    --soft: #858B8E;
+    --line: #E1E4E5;
+    --field: #F4F5F5;
+    /* verdict colours */
+    --sun-glow-1: #FFE6BD; --sun-glow-2: #FFC6A3;   /* "all good": warm sunrise behind the house */
+    --sun-1: #F7A93B;      --sun-2: #E35F3D;        /* the house itself */
+    --ice: #4F95BC;  --ice-tint: #DDEDF5;  --ice-zone: rgba(125, 182, 211, .22);
+    --rain: #4F5FA3; --rain-tint: #E1E4F3; --rain-zone: rgba(79, 95, 163, .14);
+    --dusk: #8A7E9C; --dusk-tint: #E7E3EE;
+    --amber: #B87A1E; --amber-tint: #F4E7CF;
+    --alarm: #E24D4D;
+    --ok: #16AE98; --ok-tint: #DDF3EF;
+    --plot: #1C1F20;
+    --font: "Avenir Next", "Montserrat", "Nunito Sans", "Segoe UI", system-ui, -apple-system, sans-serif;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --teal: #12917F; --teal-ink: #9FE3D7;
+      --bg: #111516; --card: #1B2123; --ink: #ECEFEF; --soft: #98A1A4; --line: #2B3335; --field: #232A2C;
+      --sun-glow-1: #4B2D21; --sun-glow-2: #5E3424; --sun-1: #FFB34F; --sun-2: #EE7048;
+      --ice: #8CC3DE; --ice-tint: #1B3340; --ice-zone: rgba(140, 195, 222, .16);
+      --rain: #98A2E0; --rain-tint: #232947; --rain-zone: rgba(152, 162, 224, .16);
+      --dusk: #A99CBF; --dusk-tint: #2A2734;
+      --amber: #DDA650; --amber-tint: #3A2E1A;
+      --alarm: #FF6B6B; --ok: #3CC7B1; --ok-tint: #173A34;
+      --plot: #ECEFEF;
+    }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html { -webkit-text-size-adjust: 100%; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.5 var(--font); font-variant-numeric: tabular-nums; }
+  :focus-visible { outline: 3px solid var(--teal); outline-offset: 2px; border-radius: 10px; }
+  button { font: inherit; }
+
+  /* ------------------------------------------------------------------ app bar */
+  /* A full-width bar with a centred "tab" that reaches further down, like the original app. */
+  .appbar { position: relative; background: var(--teal); color: #fff; height: 64px; }
+  .appbar .tab { position: absolute; left: 50%; transform: translateX(-50%); top: 0; min-width: 300px; max-width: 92vw;
+                 padding: 10px 46px 14px; text-align: center; background: var(--teal); border-radius: 0 0 40px 40px; }
+  .appbar h1 { margin: 0; font-size: 30px; line-height: 1.15; font-weight: 700; letter-spacing: -0.01em;
+               white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .appbar p { margin: 2px 0 0; font-size: 15px; opacity: .85; }
+  .appbar p b { font-weight: 700; opacity: 1; }
+  .arm { position: absolute; right: 16px; top: 14px; border: 0; cursor: pointer; border-radius: 999px;
+         padding: 7px 14px 7px 11px; display: inline-flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 650;
+         background: rgba(255, 255, 255, .18); color: #fff; }
+  .arm i { width: 11px; height: 11px; border-radius: 50%; background: rgba(255, 255, 255, .55); }
+  .arm[aria-pressed="true"] { background: #fff; color: var(--ink); }
+  .arm[aria-pressed="true"] i { background: var(--alarm); box-shadow: 0 0 0 4px rgba(226, 77, 77, .22); }
+  .wrap { max-width: 920px; margin: 0 auto; padding: 46px 18px 60px; }
+
+  /* ------------------------------------------------------------------ one place (= one Sense) */
+  .place { margin-bottom: 40px; }
+  .devhead { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 0 4px 10px; }
+  .devhead .name { font-size: 18px; font-weight: 700; }
+  .chip { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 650;
+          padding: 3px 11px 3px 9px; border-radius: 999px; background: var(--card); color: var(--soft); }
+  .chip i { width: 9px; height: 9px; border-radius: 50%; background: var(--soft); }
+  .chip.on { background: var(--ok); color: #fff; } .chip.on i { background: #fff; }
+  .chip.busy { color: var(--ink); } .chip.busy i { background: var(--amber); }
+  .devhead .batt { font-size: 14px; color: var(--soft); }
+
+  /* The verdict bar: modelled on the original message bar, with its two round buttons on the right. */
+  .verdict { display: grid; grid-template-columns: 56px 1fr auto; gap: 14px; align-items: center;
+             padding: 16px 16px 16px 18px; border-radius: 22px; background: var(--card);
+             border: 1.5px solid var(--line); }
+  .house { width: 56px; height: 52px; display: block; }
+  .house .body { fill: var(--soft); }
+  .house .sym { stroke: #FFFBF5; fill: none; stroke-width: 8; stroke-linecap: round; stroke-linejoin: round; }
+  .house .sym .dot { fill: #FFFBF5; stroke: none; }
+  .headline { margin: 0; font-size: 21px; line-height: 1.2; font-weight: 700; }
+  .explain { margin: 3px 0 0; font-size: 15px; }
+  .when { margin: 4px 0 0; font-size: 13px; color: var(--soft); }
+  .vbtns { display: flex; gap: 0; border-left: 1.5px solid var(--line); padding-left: 6px; align-self: stretch; align-items: center; }
+  .rbtn { width: 46px; height: 46px; border: 0; background: transparent; border-radius: 50%; cursor: pointer;
+          display: grid; place-items: center; color: var(--teal); text-decoration: none; }
+  .rbtn:hover { background: rgba(0, 0, 0, .05); }
+  .rbtn svg { width: 26px; height: 26px; }
+  .rbtn.spin svg { animation: spin 1.1s linear infinite; }
+  .rbtn.dl { color: var(--soft); }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .ack { grid-column: 2 / -1; justify-self: start; font-size: 14px; border: 0; border-radius: 10px; padding: 7px 13px;
+         cursor: pointer; background: var(--bg); color: var(--ink); }
+
+  .state-ok .verdict { background: linear-gradient(120deg, var(--sun-glow-1), var(--sun-glow-2)); border-color: transparent; }
+  .state-ok .house .body { fill: url(#sunrise); }
+  .state-cold .verdict { background: var(--ice-tint); border-color: transparent; }   .state-cold .house .body { fill: var(--ice); }
+  .state-wet .verdict { background: var(--rain-tint); border-color: transparent; }   .state-wet .house .body { fill: var(--rain); }
+  .state-silent .verdict { background: var(--dusk-tint); border-color: transparent; } .state-silent .house .body { fill: var(--dusk); }
+  .state-alarm .verdict { background: var(--ink); color: var(--bg); border-color: transparent; }
+  .state-alarm .house .body { fill: var(--alarm); }
+  .state-alarm .when { color: inherit; opacity: .7; }
+  .state-alarm .vbtns { border-color: rgba(255, 255, 255, .2); }
+  .state-ok .vbtns, .state-cold .vbtns, .state-wet .vbtns, .state-silent .vbtns { border-color: rgba(0, 0, 0, .08); }
+
+  /* ------------------------------------------------------------------ tiles, as in the original app */
+  .tiles { display: grid; grid-template-columns: 1fr 1fr; gap: 34px 20px; margin: 34px 0 10px; text-align: center; }
+  .tile .val { display: inline-flex; align-items: flex-start; gap: 4px; position: relative; }
+  .tile .icon { position: absolute; right: 100%; margin-right: 12px; top: 50%; transform: translateY(-50%);
+                width: 30px; height: 40px; color: var(--soft); }
+  .tile .num { font-size: 56px; line-height: 1; font-weight: 800; letter-spacing: -0.02em; }
+  .tile .unit { font-size: 22px; font-weight: 600; color: var(--soft); margin-top: 4px; }
+  .tile .word { margin: 12px 0 0; font-size: 18px; font-weight: 700; min-height: 1.4em; }
+  .tile .label { margin: 0; font-size: 16px; color: var(--soft); }
+  .tile .fact { margin: 6px auto 0; font-size: 13px; color: var(--soft); max-width: 30ch; }
+  .tiles.big .num { font-size: 84px; }
+  .tiles.big .unit { font-size: 28px; }
+  .tiles.small { gap: 30px 20px; margin-top: 44px; grid-template-columns: repeat(3, 1fr); }
+  .tiles.small .num { font-size: 38px; }
+  .tiles.small .unit { font-size: 16px; margin-top: 2px; }
+  .tiles.small .word { font-size: 15px; margin-top: 8px; }
+  .tiles.small .label { font-size: 14px; }
+  .tiles.small .text { font-size: 26px; font-weight: 800; line-height: 1.15; }
+  .tile .text { font-weight: 800; }
+  .dotmove { display: inline-block; width: 12px; height: 12px; border-radius: 50%; background: var(--teal);
+             margin-right: 8px; vertical-align: middle; }
+  .dotmove.still { background: var(--line); }
+
+  /* ------------------------------------------------------------------ history charts */
+  .history { margin-top: 40px; background: var(--card); border-radius: 22px; padding: 18px 20px 16px; }
+  .history header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; }
+  .history h3 { margin: 0; font-size: 17px; }
+  .charts { display: grid; grid-template-columns: 1fr 1fr; gap: 18px 26px; margin-top: 12px; }
+  .charts h4 { margin: 0 0 4px; font-size: 14px; font-weight: 650; color: var(--soft); }
+  .chart { width: 100%; height: 150px; display: block; }
+  .legend { margin: 6px 0 0; font-size: 12px; color: var(--soft); display: flex; align-items: center; gap: 8px; }
+  .legend i { width: 14px; height: 10px; border-radius: 4px; flex: none; }
+  .seg2 { display: inline-flex; background: var(--bg); border-radius: 999px; padding: 3px; gap: 2px; }
+  .seg2 button { font-size: 13px; border: 0; background: transparent; color: var(--soft); padding: 5px 12px;
+                 border-radius: 999px; cursor: pointer; }
+  .seg2 button[aria-pressed="true"] { background: var(--teal); color: #fff; }
+  .dl { margin: 12px 0 0; font-size: 14px; }
+  .dl a { color: var(--soft); text-underline-offset: 3px; }
+
+  /* ------------------------------------------------------------------ other (inactive) Sense */
+  .others { margin: -14px 0 30px; border-radius: 18px; background: var(--card); padding: 2px 18px; }
+  .others > summary { cursor: pointer; padding: 12px 0; color: var(--soft); font-size: 15px; }
+  .orow { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; padding: 10px 0;
+          border-top: 1px solid var(--line); font-size: 15px; }
+  .orow b { font-weight: 650; } .orow span { color: var(--soft); }
+
+  /* ------------------------------------------------------------------ settings */
+  .tech { border-radius: 22px; background: var(--card); padding: 4px 20px; }
+  .tech > summary { cursor: pointer; padding: 14px 0; font-weight: 700; font-size: 17px; }
+  .tech > summary .hint { font-weight: 500; color: var(--amber); font-size: 14px; margin-left: 6px; }
+  .tech-inner { padding: 0 0 20px; }
+  .tech h2 { font-size: 18px; margin: 26px 0 12px; }
+  .tech h2:first-child { margin-top: 6px; }
+  .panel { border-radius: 16px; background: var(--field); padding: 16px 18px; margin-bottom: 14px; }
+  .tech .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+  .tech .row:first-child { margin-top: 0; }
+  .tech button, .tech input, .tech select { font-size: 15px; border-radius: 12px; border: 1px solid var(--line);
+                 background: var(--card); color: var(--ink); padding: 7px 12px; }
+  .tech button { cursor: pointer; }
+  .tech button.primary { background: var(--teal); color: #fff; border-color: transparent; }
+  .tech button:disabled { opacity: .5; cursor: default; }
+  .tech button.small { font-size: 13px; padding: 4px 10px; }
+  .result { font-size: 14px; color: var(--soft); }
+  .note { font-size: 14px; color: var(--soft); margin: 8px 0 0; }
+  .form { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px 16px; }
+  .form label { display: flex; flex-direction: column; gap: 4px; font-size: 14px; color: var(--soft); }
+  .form input { width: 100%; }
+  .form h3 { grid-column: 1 / -1; font-size: 15px; margin: 8px 0 0; }
+  .chk, .form label.chk { display: flex; flex-direction: row; align-items: center; gap: 8px; font-size: 15px; color: var(--ink); }
+  .chk input { width: auto !important; }
+  .status-ok { color: var(--ok); } .status-bad { color: var(--amber); }
+  .alog, .log { font: 13px/1.6 var(--mono); color: var(--soft); max-height: 240px; overflow: auto; white-space: pre-wrap;
+                word-break: break-word; margin-top: 10px; }
+  .log .t { margin-right: 8px; }
+  .tech details > summary { cursor: pointer; color: var(--soft); font-size: 14px; }
+  .wrow { display: grid; grid-template-columns: 150px 1fr; gap: 2px 16px; padding: 10px 0; border-top: 1px solid var(--line); font-size: 15px; }
+  .wrow:first-of-type { border-top: 0; }
+  .wrow b { grid-row: span 2; }
+
+  /* device card in the settings */
+  .dcard { border-radius: 18px; background: var(--field); margin-bottom: 16px; overflow: hidden; }
+  .dhead { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 12px 18px; background: var(--line); }
+  .dcard.is-on .dhead { box-shadow: inset 5px 0 0 var(--ok); }
+  .dev-name { font-size: 17px !important; font-weight: 700; width: 210px; background: transparent !important;
+              border-color: transparent !important; padding-left: 6px !important; }
+  .dev-name:hover, .dev-name:focus { border-color: var(--line) !important; background: var(--card) !important; }
+  .badge { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 650; padding: 4px 12px 4px 9px;
+           border-radius: 999px; background: var(--card); color: var(--soft); }
+  .badge i { width: 10px; height: 10px; border-radius: 50%; background: var(--soft); }
+  .badge.on { background: var(--ok); color: #fff; } .badge.on i { background: #fff; }
+  .badge.busy { color: var(--ink); } .badge.busy i { background: var(--amber); }
+  .dmeta { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 13px; color: var(--soft); }
+  .dbody { padding: 4px 18px 16px; display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 0 26px; }
+  .dsec h4 { font-size: 14px; font-weight: 650; margin: 14px 0 6px; color: var(--soft); }
+  .doff { padding: 12px 18px 16px; }
+  .dcard:not(.is-on) .dbody { display: none; }
+  .dcard.is-on .doff { display: none; }
+  .more { grid-column: 1 / -1; margin-top: 14px; }
+  .banner { margin: 12px 18px 0; padding: 12px 14px; border-radius: 14px; background: var(--amber-tint);
+            display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; }
+  .swatch { width: 34px; height: 34px; border-radius: 50%; animation: pulse 1s ease-in-out infinite alternate; }
+  @keyframes pulse { from { opacity: .5; } to { opacity: 1; } }
+  .raw { font: 12px var(--mono); color: var(--soft); margin-top: 8px; word-break: break-all; }
+  .seg { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .seg button { display: flex; flex-direction: column; align-items: flex-start; }
+  .seg button small { font-size: 12px; color: var(--soft); }
+  .seg button.active { border-color: var(--ok); background: var(--ok-tint); }
+  .sw-state { font-size: 13px; color: var(--soft); }
+
+  /* ------------------------------------------------------------------ footer */
+  .foot { margin-top: 40px; padding: 18px 4px 0; border-top: 1px solid var(--line); display: flex; flex-wrap: wrap;
+          justify-content: space-between; gap: 6px 20px; font-size: 14px; color: var(--soft); }
+  .foot .ver { font-weight: 700; color: var(--ink); }
+  .foot .heart { color: var(--sun-2); }
+
+  /* ------------------------------------------------------------------ small screens */
+  @media (max-width: 680px) {
+    .appbar { height: 58px; }
+    .appbar .tab { min-width: 0; width: 74vw; padding: 8px 18px 12px; border-radius: 0 0 30px 30px; }
+    .appbar h1 { font-size: 24px; }
+    .appbar p { font-size: 13px; }
+    .arm { top: auto; bottom: -50px; right: 12px; font-size: 13px; background: var(--card); color: var(--ink); box-shadow: 0 0 0 1px var(--line); }
+    .arm i { background: var(--soft); }
+    .wrap { padding: 72px 12px 50px; }
+    .verdict { grid-template-columns: 44px 1fr; padding: 14px; }
+    .house { width: 44px; height: 41px; }
+    .vbtns { grid-column: 1 / -1; border-left: 0; border-top: 1.5px solid var(--line); padding: 6px 0 0; justify-content: flex-end; }
+    .tiles.big .num { font-size: 64px; }
+    .tiles.small { grid-template-columns: 1fr 1fr; }
+    .tile .icon { display: none; }
+    .charts { grid-template-columns: 1fr; }
+    .wrow { grid-template-columns: 1fr; } .wrow b { grid-row: auto; }
+  }
+  @media (prefers-reduced-motion: reduce) { .swatch, .rbtn.spin svg { animation: none; } }
+</style>
+</head>
+<body>
+<!-- shared gradient for the house emblem in the "all good" state -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <linearGradient id="sunrise" x1="0" y1="0" x2="0.35" y2="1">
+      <stop offset="0" style="stop-color: var(--sun-1)"/>
+      <stop offset="1" style="stop-color: var(--sun-2)"/>
+    </linearGradient>
+  </defs>
+</svg>
+
+<header class="appbar">
+  <div class="tab">
+    <h1 id="title">Sense</h1>
+    <p id="sub">Verbinde …</p>
+  </div>
+  <button class="arm" id="arm" aria-pressed="false" title="Alarmanlage ein- oder ausschalten">
+    <i></i><span id="arm-text">Alarmanlage aus</span>
+  </button>
+</header>
+
+<main class="wrap">
+  <div id="places"><p class="when">Suche nach dem Sense …</p></div>
+  <details class="others" id="others" hidden>
+    <summary id="others-sum">Weitere Sense</summary>
+    <div id="others-list"></div>
+  </details>
+
+  <details class="tech" id="tech">
+    <summary>Einstellungen <span class="hint" id="tech-hint"></span></summary>
+    <div class="tech-inner">
+
+      <h2>Alarmanlage</h2>
+      <div class="panel">
+        <p class="note" style="margin-top:0">Ist sie scharf, meldet sich das Handy bei ungewöhnlichem Lärm oder wenn der
+          Sense bewegt oder erschüttert wird. Was „ungewöhnlich“ ist, lernt sie selbst aus den Messungen –
+          am besten aus Zeiten, in denen sie scharf ist und das Haus leer.</p>
+        <div class="row">
+          <label class="chk"><input type="checkbox" id="w-laerm"> Lärm melden</label>
+          <label class="chk"><input type="checkbox" id="w-bew"> Bewegung und Erschütterung melden</label>
+          <label class="chk"><input type="checkbox" id="w-ton"> Alarmton am Sense (10 s)</label>
+          <span class="result" id="w-out"></span>
+        </div>
+        <div id="w-devices" style="margin-top:10px"></div>
+        <p class="note">Tipp: Für die Alarmanlage den Lärmsensor anlassen und als Stufe „Normal“ oder „Sparsam“ wählen.
+          Bewegungen meldet der Sense sofort, unabhängig vom Messintervall.</p>
+      </div>
+
+      <h2>Geräte</h2>
+      <div id="tech-devices"></div>
+      <details class="panel" id="tech-off" hidden>
+        <summary id="tech-off-sum">Nicht verbunden</summary>
+        <div id="tech-off-list" style="margin-top:10px"></div>
+      </details>
+
+      <h2>Benachrichtigungen</h2>
+      <div class="panel">
+        <p class="note" style="margin-top:0" id="al-status">–</p>
+        <div class="form" style="margin-top:12px">
+          <h3>Grenzen</h3>
+          <label>Melden unter … °C<input id="al-tmin" type="number" step="0.5"></label>
+          <label>Melden über … °C (leer = nie)<input id="al-tmax" type="number" step="0.5"></label>
+          <label>Melden über … % Luftfeuchte<input id="al-hmax" type="number"></label>
+          <label>Melden, wenn … Minuten nichts kommt<input id="al-silent" type="number"></label>
+          <label>Melden unter … % Batterie<input id="al-batt" type="number"></label>
+          <label>Erinnern alle … Stunden (0 = nie)<input id="al-remind" type="number"></label>
+          <h3>Versand</h3>
+          <label>Name des Orts<input id="al-ort"></label>
+          <label>ntfy-Thema (geheim halten)<input id="al-thema" placeholder="z. B. sense-haus-x8f3m2qz"></label>
+          <label>ntfy-Server<input id="al-server" placeholder="https://ntfy.sh"></label>
+          <label>ntfy-Token (optional)<input id="al-token" type="password"></label>
+          <label>Lebenszeichen-Adresse (healthchecks.io)<input id="al-hb" placeholder="https://hc-ping.com/…"></label>
+          <label class="chk" style="align-self:end"><input id="al-on" type="checkbox"> Benachrichtigungen an</label>
+        </div>
+        <div class="row" style="margin-top:14px">
+          <button class="primary" id="al-save">Speichern</button>
+          <button id="al-test">Test-Nachricht senden</button>
+          <span class="result" id="al-out"></span>
+        </div>
+        <details style="margin-top:12px"><summary>Verlauf der Benachrichtigungen</summary><div class="alog" id="al-log"></div></details>
+      </div>
+
+      <details class="panel">
+        <summary>Befehle von Hand senden (für Tests)</summary>
+        <div class="row" style="margin-top:12px">
+          <select id="dev-select" aria-label="Gerät"></select>
+          <input id="ep" value="0x0003" aria-label="Endpunkt" style="width:110px">
+          <input id="body" placeholder="Inhalt, z. B. 01 01" aria-label="Inhalt" style="width:200px">
+          <button class="primary" id="btn-send">Senden</button>
+        </div>
+        <div class="result" id="send-result" style="margin-top:8px"></div>
+        <p class="note">0x0000 sofort messen, 0x0001 Messintervall (2 × 2 Byte Sekunden), 0x0002 Bewegungsschwelle
+          (genau 2 Byte, z. B. 33 00), 0x0003 CO2/VOC, 0x0004 Lärm, 0x0006 Alarmton (Dauer, Melodie 1–3).
+          0xFA02 ist gesperrt, weil er vermutlich die Kopplung löst.</p>
+      </details>
+    </div>
+  </details>
+
+  <footer class="foot">
+    <span class="ver" id="version">MicroBot Sense App</span>
+    <span>made with <span class="heart" aria-label="Liebe">♥</span> by Subliminal Society</span>
+  </footer>
+</main>
+
+<!-- ==================================================================== one place per active Sense -->
+<template id="tpl-place">
+  <section class="place state-wait">
+    <div class="devhead">
+      <span class="name"></span>
+      <span class="chip"><i></i><span class="chip-text"></span></span>
+      <span class="batt"></span>
+    </div>
+
+    <div class="verdict">
+      <svg class="house" viewBox="0 0 120 112" aria-hidden="true">
+        <path class="body" d="M60 6c3 0 5.8 1.1 8 3l42 36c3.4 2.9 5.3 7 5.3 11.4V96c0 5.5-4.5 10-10 10H14.7c-5.5 0-10-4.5-10-10V56.4c0-4.4 1.9-8.5 5.3-11.4L52 9c2.2-1.9 5-3 8-3z"/>
+        <g class="sym"></g>
+      </svg>
+      <div>
+        <h2 class="headline">Noch keine Messung.</h2>
+        <p class="explain"></p>
+        <p class="when"></p>
+      </div>
+      <div class="vbtns">
+        <button class="rbtn b-measure" title="Jetzt messen" aria-label="Jetzt messen">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M20 12a8 8 0 0 1-14.3 4.9"/><path d="M4 12a8 8 0 0 1 14.3-4.9"/><path d="M18.5 3v4.2h-4.2"/><path d="M5.5 21v-4.2h4.2"/>
+          </svg>
+        </button>
+        <a class="rbtn dl dl-icon" download title="Alle Messwerte herunterladen (CSV)" aria-label="Messwerte herunterladen">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 14v5a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-5"/><path d="M12 4v11"/><path d="M7.5 10.5 12 15l4.5-4.5"/>
+          </svg>
+        </a>
+      </div>
+      <button class="ack" hidden>Gesehen – Hinweis ausblenden</button>
+    </div>
+
+    <div class="readings">
+      <!-- the two values that matter for the weekend house -->
+      <div class="tiles big">
+        <div class="tile">
+          <span class="val">
+            <svg class="icon" viewBox="0 0 30 40" fill="currentColor" aria-hidden="true">
+              <rect x="10" y="4" width="10" height="3" rx="1.5"/><rect x="10" y="10" width="10" height="3" rx="1.5"/>
+              <rect x="10" y="16" width="10" height="3" rx="1.5"/><rect x="10" y="22" width="10" height="3" rx="1.5"/>
+              <rect x="10" y="28" width="10" height="3" rx="1.5"/>
+            </svg>
+            <span class="num n-temp">–</span><span class="unit">°C</span>
+          </span>
+          <p class="word wt-temp"></p>
+          <p class="label">Temperatur</p>
+          <p class="fact f-temp"></p>
+        </div>
+        <div class="tile">
+          <span class="val">
+            <svg class="icon" viewBox="0 0 30 40" fill="currentColor" aria-hidden="true">
+              <path d="M15 5c0 0-10 12-10 19a10 10 0 0 0 20 0C25 17 15 5 15 5z" opacity=".35"/>
+            </svg>
+            <span class="num n-hum">–</span><span class="unit">%</span>
+          </span>
+          <p class="word wt-hum"></p>
+          <p class="label">Luftfeuchtigkeit</p>
+          <p class="fact f-hum"></p>
+        </div>
+      </div>
+
+      <!-- everything else, smaller -->
+      <div class="tiles small">
+        <div class="tile"><span class="val"><span class="num t-lux">–</span><span class="unit">lx</span></span>
+          <p class="word w-lux"></p><p class="label">Licht</p></div>
+        <div class="tile"><span class="val"><span class="num t-noise">–</span><span class="unit u-noise">dB</span></span>
+          <p class="word w-noise"></p><p class="label">Lärm</p></div>
+        <div class="tile"><span class="val"><span class="text t-move">–</span></span>
+          <p class="word w-move"></p><p class="label">Lage</p></div>
+        <div class="tile"><span class="val"><span class="num t-press">–</span><span class="unit">hPa</span></span>
+          <p class="word w-press"></p><p class="label">Luftdruck</p></div>
+        <div class="tile"><span class="val"><span class="num t-co2">–</span><span class="unit u-co2">ppm</span></span>
+          <p class="word w-co2"></p><p class="label">CO2</p></div>
+        <div class="tile"><span class="val"><span class="num t-tvoc">–</span><span class="unit u-tvoc">ppb</span></span>
+          <p class="word w-tvoc"></p><p class="label">Luftqualität</p></div>
+      </div>
+
+      <section class="history">
+        <header>
+          <h3>Verlauf</h3>
+          <div class="seg2" role="group" aria-label="Zeitraum">
+            <button data-h="24" aria-pressed="true">24 Stunden</button>
+            <button data-h="168" aria-pressed="false">7 Tage</button>
+          </div>
+        </header>
+        <div class="charts">
+          <div>
+            <h4>Temperatur</h4>
+            <canvas class="chart c-temp" aria-label="Temperaturverlauf"></canvas>
+            <p class="legend"><i style="background:var(--ice-zone)"></i><span class="l-temp"></span></p>
+          </div>
+          <div>
+            <h4>Luftfeuchtigkeit</h4>
+            <canvas class="chart c-hum" aria-label="Verlauf der Luftfeuchtigkeit"></canvas>
+            <p class="legend"><i style="background:var(--rain-zone)"></i><span class="l-hum"></span></p>
+          </div>
+        </div>
+        <p class="dl"><a class="dl-link" download>Alle Messwerte herunterladen (CSV)</a></p>
+      </section>
+    </div>
+  </section>
+</template>
+
+<!-- ==================================================================== one device card in the settings -->
+<template id="tpl-tech">
+  <article class="dcard">
+    <header class="dhead">
+      <input class="dev-name" aria-label="Name des Geräts" title="Zum Umbenennen anklicken">
+      <span class="badge"><i></i><span class="conn">–</span></span>
+      <span class="dmeta"><span class="batt"></span><span class="meta"></span></span>
+    </header>
+    <div class="banner" hidden>
+      <span class="swatch" hidden></span>
+      <span class="btext"></span>
+      <button class="primary b-pair">Koppeln</button>
+    </div>
+    <!-- shown while the Sense is disconnected, ignored or not paired -->
+    <div class="doff">
+      <p class="note off-text" style="margin-top:0"></p>
+      <div class="row">
+        <label class="chk"><input type="checkbox" class="b-fixed-off"> Fest zuordnen</label>
+        <button class="small b-forget">Aus der Liste entfernen</button>
+        <span class="result r-off"></span>
+      </div>
+    </div>
+    <!-- shown while connected and paired -->
+    <div class="dbody">
+      <section class="dsec">
+        <h4>Messen</h4>
+        <div class="row">
+          <button class="primary b-sync">Jetzt messen</button>
+          <span class="result r-sync"></span>
+        </div>
+        <p class="note m-state">Messintervall: –</p>
+        <div class="seg m-seg"></div>
+        <div class="row">
+          <span class="note" style="margin:0">Eigenes Intervall</span>
+          <input class="m-sec" type="number" min="5" max="65535" value="300" style="width:90px" aria-label="Sekunden">
+          <span class="note" style="margin:0">s</span>
+          <button class="m-custom">Setzen</button>
+          <span class="result m-out"></span>
+        </div>
+      </section>
+      <section class="dsec">
+        <h4>Sensoren</h4>
+        <div class="row"><button class="b-noise">Lärmsensor …</button><span class="sw-state sw-noise"></span></div>
+        <div class="row"><button class="b-chem">CO2/VOC-Sensor …</button><span class="sw-state sw-chem"></span></div>
+        <div class="row">
+          <span class="note" style="margin:0">Bewegungsempfindlichkeit</span>
+          <select class="s-sens" aria-label="Bewegungsempfindlichkeit"></select>
+          <span class="result r-sens"></span>
+        </div>
+        <div class="row"><button class="small b-repair">Bewegungserkennung zurücksetzen</button>
+          <span class="result r-repair"></span></div>
+      </section>
+      <section class="dsec">
+        <h4>Gerät</h4>
+        <div class="row">
+          <button class="b-beep">Piepen lassen</button>
+          <button class="b-batt">Batterie abfragen</button>
+        </div>
+        <div class="row">
+          <button class="b-alarm">Alarmton</button>
+          <select class="a-mel" aria-label="Melodie">
+            <option value="1">Melodie 1</option><option value="2">Melodie 2</option><option value="3">Melodie 3</option>
+          </select>
+          <select class="a-sec" aria-label="Dauer">
+            <option value="1">1 s</option><option value="3" selected>3 s</option><option value="5">5 s</option><option value="10">10 s</option>
+          </select>
+        </div>
+        <div class="row"><label class="chk"><input type="checkbox" class="b-fixed">
+          Fest zuordnen – andere Sense in der Nähe ignorieren</label></div>
+        <div class="row"><button class="b-pair2">Neu koppeln</button><span class="result r-act"></span></div>
+      </section>
+      <details class="more">
+        <summary>Protokoll und Werkzeuge</summary>
+        <div class="row" style="margin-top:10px">
+          <button class="small b-copy">Protokoll kopieren</button><span class="result r-copy"></span>
+          <button class="small b-forget2">Aus der Liste entfernen</button>
+        </div>
+        <p class="raw">Rohdaten der letzten Messung: <span class="f-raw">–</span></p>
+        <div class="log"></div>
+      </details>
+    </div>
+  </article>
+</template>
+
+<script>
+"use strict";
+/* ==========================================================================================
+   State and small helpers
+   ========================================================================================== */
+const $ = (id) => document.getElementById(id);
+const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+const views = {};          // device id -> { place, tech, hours, lastLogN }
+let SENS = [], MODES = [], NOW = null, ALERTS = null, alertsFilled = false, LAST = null;
+// Colours of the pairing LED (the Sense flashes several; the user presses the button on the right one)
+const SWATCH = { magenta: "#ff00ff", cyan: "#00ffff", gelb: "#ffff00" };
+const LOOKS = { magenta: "auf der LED eher lila", cyan: "auf der LED eher türkis", gelb: "auf der LED eher gelbgrün" };
+
+/* German number and time formatting */
+const num = (n, d = 0) => (typeof n === "number" && isFinite(n))
+  ? n.toLocaleString("de-DE", { minimumFractionDigits: d, maximumFractionDigits: d }) : "–";
+const num1 = (n) => (Number.isInteger(n) ? num(n) : num(n, 1));
+function ago(ts) {
+  const m = Math.max(0, Math.round((NOW - ts) / 60));
+  if (m < 1) return "gerade eben";
+  if (m === 1) return "vor 1 Minute";
+  if (m < 90) return "vor " + m + " Minuten";
+  const h = m / 60;
+  if (h < 36) return "vor " + num(h, h < 10 ? 1 : 0) + " Stunden";
+  return "vor " + num(h / 24, 1) + " Tagen";
+}
+const clock = (ts) => new Date(ts * 1000).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" });
+const fmtSec = (s) => (s >= 60 && s % 60 === 0) ? (s / 60) + " min" : s + " s";
+
+/* Symbols drawn inside the house emblem, one per verdict state */
+const SYMBOLS = {
+  ok:     '<path d="M40 70l13 13 27-29"/>',
+  cold:   '<path d="M60 46v52M38 59l44 26M38 85l44-26"/><path d="M53 49l7 6 7-6M53 95l7-6 7 6"/>',
+  wet:    '<path d="M48 54c0 0-10 13-10 20a10 10 0 0 0 20 0c0-7-10-20-10-20z"/><path d="M74 62c0 0-10 13-10 20a10 10 0 0 0 20 0c0-7-10-20-10-20z"/>',
+  silent: '<path d="M50 62a10 10 0 1 1 15 8.6c-3.4 2-5 4.2-5 7.4"/><circle class="dot" cx="60" cy="91" r="4.5"/>',
+  alarm:  '<path d="M60 50v28"/><circle class="dot" cx="60" cy="92" r="5"/>',
+  wait:   '<circle class="dot" cx="44" cy="76" r="5"/><circle class="dot" cx="60" cy="76" r="5"/><circle class="dot" cx="76" cy="76" r="5"/>',
+};
+
+/* ==========================================================================================
+   Verdict: is everything fine, or do I need to go there?
+   Priority: burglar alarm > no data > cold (+ wet) > wet > too warm > ok.
+   The thresholds are the user's own (Einstellungen -> Benachrichtigungen), the same ones that trigger
+   push messages, so the page and the phone never disagree.
+   ========================================================================================== */
+function verdict(d) {
+  const A = (ALERTS && ALERTS.alarme) || {};
+  const L = d.last, al = d.alerts || {};
+  const silentLimit = (A.funkstille_minuten || 120) * 60;
+  const W = d.waechter && d.waechter.alarm;
+  if (W) return { state: "alarm", ack: true,
+    head: W.art === "laerm" ? "Ungewöhnlicher Lärm." : "Der Sense wurde bewegt.",
+    text: W.text + " Gemeldet am " + W.zeit + " Uhr." };
+  if (!d.last_ts || !L) {
+    const notPaired = d.connection === "verbunden" && !d.authorized && d.status != null;
+    return { state: "wait", head: "Noch keine Messung.",
+             text: notPaired ? "Der Sense ist noch nicht gekoppelt. Das geht unten unter „Einstellungen“."
+                             : "Sobald der Sense misst, steht hier, ob alles in Ordnung ist." };
+  }
+  const t = L.temperatur, h = L.luftfeuchte;
+  // Either an active server alarm (with hysteresis, like the push message) or the current value beyond the limit
+  const cold = !!al.kalt || (A.temperatur_min != null && t < A.temperatur_min);
+  const wet = !!al.feucht || (A.luftfeuchte_max != null && h > A.luftfeuchte_max);
+  const warm = !!al.warm || (A.temperatur_max != null && t > A.temperatur_max);
+  const silent = !!al.funkstille || (NOW - d.last_ts > silentLimit);
+  if (silent) return { state: "silent", head: "Keine aktuellen Daten.",
+    text: "Seit " + ago(d.last_ts).replace("vor ", "") + " kommt nichts mehr an. Das kann am Strom, am WLAN, " +
+          "am Raspberry Pi oder am Sense liegen. Unten stehen die letzten bekannten Werte." };
+  if (cold && wet) return { state: "cold", head: "Zu kalt und zu feucht.",
+    text: "Nur " + num1(t) + " °C bei " + num(h) + " % Luftfeuchte. Die Heizung läuft vermutlich nicht, " +
+          "und es könnte Wasser hereinkommen. Hinfahren oder jemanden nachsehen lassen." };
+  if (cold) return { state: "cold", head: "Es wird zu kalt.",
+    text: "Nur noch " + num1(t) + " °C, deine Grenze liegt bei " + num1(A.temperatur_min) + " °C. " +
+          "Die Heizung läuft vermutlich nicht. Hinfahren oder jemanden nachsehen lassen." };
+  if (wet) return { state: "wet", head: "Es ist ungewöhnlich feucht.",
+    text: num(h) + " % Luftfeuchte, deine Grenze liegt bei " + num(A.luftfeuchte_max) + " %. " +
+          "Vielleicht kommt Wasser herein. Nachsehen lohnt sich." };
+  if (warm) return { state: "wet", head: "Es ist sehr warm.",
+    text: num1(t) + " °C, deine Grenze liegt bei " + num1(A.temperatur_max) + " °C." };
+  return { state: "ok", head: "Alles in Ordnung.",
+    text: "Warm genug und trocken – kein Grund hinzufahren." };
+}
+
+/* Short notes under the big numbers: 24 h range and the trend of the last 3 hours */
+function trend(H, key, unit, calm) {
+  if (!H.length) return "";
+  const last = H[H.length - 1];
+  const target = last.t - 3 * 3600;
+  let best = null;
+  for (const p of H) if (typeof p[key] === "number" && Math.abs(p.t - target) < 2700 &&
+                         (!best || Math.abs(p.t - target) < Math.abs(best.t - target))) best = p;
+  if (!best) return "";
+  const diff = last[key] - best[key];
+  if (Math.abs(diff) < calm) return "seit 3 Stunden etwa gleich";
+  return "seit 3 Stunden um " + num1(Math.round(Math.abs(diff) * 10) / 10) + " " + unit + " " + (diff < 0 ? "gefallen" : "gestiegen");
+}
+function dayRange(H, key, unit) {
+  const v = H.filter((p) => p.t > NOW - 86400 && typeof p[key] === "number").map((p) => p[key]);
+  if (v.length < 2) return "";
+  return "24 h: " + num1(Math.min(...v)) + " bis " + num1(Math.max(...v)) + " " + unit;
+}
+
+/* Rating words with the thresholds of the original app (it had no German texts, so these are translations) */
+const RATE = {
+  temperatur: [[0, "Frost"], [10, "kalt"], [19.4, "kühl"], [27.5, "warm"], [Infinity, "heiß"]],
+  luftfeuchte: [[19.9, "viel zu trocken"], [29.9, "trocken"], [39.9, "etwas trocken"], [59.9, "angenehm"], [79.9, "feucht"], [Infinity, "zu feucht"]],
+  helligkeit: [[0.9, "kein Licht"], [20, "fast dunkel"], [50, "dunkel"], [100, "etwas Licht"], [150, "normales Licht"],
+               [250, "gutes Licht"], [500, "sehr gutes Licht"], [10000, "sehr hell"], [Infinity, "extrem hell"]],
+  laerm: [[35, "sehr leise"], [45, "leise"], [60, "normal"], [75, "laut"], [95, "sehr laut"], [Infinity, "Rockband?!"]],
+  co2: [[450, "sehr gut"], [700, "gut"], [1000, "okay"], [2000, "schlecht – lüften"], [3000, "gefährlich"], [Infinity, "sofort raus!"]],
+  tvoc: [[79, "gut"], [200, "leicht belastet"], [400, "belastet"], [1200, "schädlich"], [Infinity, "sofort raus!"]],
+};
+function rate(key, v) {
+  if (typeof v !== "number") return "";
+  for (const [lim, word] of RATE[key]) if (v <= lim) return word;
+  return "";
+}
+const cap = (s) => s ? s.charAt(0).toUpperCase() + s.slice(1) : "";
+
+/* ==========================================================================================
+   History chart (canvas): honest axes, the zone beyond the user's limit shaded, gaps stay gaps
+   ========================================================================================== */
+function niceStep(range) {
+  const raw = range / 3, p = Math.pow(10, Math.floor(Math.log10(raw))), f = raw / p;
+  return (f < 1.5 ? 1 : f < 3 ? 2 : f < 7 ? 5 : 10) * p;
+}
+function drawChart(canvas, H, key, opt) {
+  const dpr = window.devicePixelRatio || 1;
+  const W = canvas.clientWidth, Hh = canvas.clientHeight;
+  if (!W) return;
+  canvas.width = W * dpr; canvas.height = Hh * dpr;
+  const ctx = canvas.getContext("2d");
+  ctx.scale(dpr, dpr);
+  ctx.clearRect(0, 0, W, Hh);
+  const ink = css("--plot"), soft = css("--soft"), line = css("--line");
+  ctx.font = "12px " + css("--font");
+  const t1 = NOW, t0 = NOW - opt.hours * 3600;
+  const pts = H.filter((p) => p.t >= t0 && typeof p[key] === "number");
+  if (pts.length < 2) {
+    ctx.fillStyle = soft; ctx.textAlign = "left";
+    ctx.fillText("Für einen Verlauf braucht es noch ein paar Messungen.", 0, Hh / 2);
+    return;
+  }
+  let lo = Math.min(...pts.map((p) => p[key])), hi = Math.max(...pts.map((p) => p[key]));
+  // pull the limit into view when it is close, so the shaded zone is visible
+  if (opt.limit != null && Math.abs(opt.limit - (opt.zone === "below" ? lo : hi)) <= opt.near) {
+    lo = Math.min(lo, opt.limit); hi = Math.max(hi, opt.limit);
+  }
+  if (hi - lo < opt.minSpan) { const m = (hi + lo) / 2; lo = m - opt.minSpan / 2; hi = m + opt.minSpan / 2; }
+  const step = niceStep(hi - lo);
+  lo = Math.floor(lo / step) * step; hi = Math.ceil(hi / step) * step;
+  const padL = 34, padR = 6, padT = 6, padB = 20;
+  const x = (t) => padL + (t - t0) / (t1 - t0) * (W - padL - padR);
+  const y = (v) => padT + (hi - v) / (hi - lo) * (Hh - padT - padB);
+
+  if (opt.limit != null && opt.limit > lo && opt.limit < hi) {          // zone beyond the limit
+    ctx.fillStyle = opt.zoneColor;
+    if (opt.zone === "below") ctx.fillRect(padL, y(opt.limit), W - padL - padR, y(lo) - y(opt.limit));
+    else ctx.fillRect(padL, y(hi), W - padL - padR, y(opt.limit) - y(hi));
+  }
+  ctx.strokeStyle = line; ctx.lineWidth = 1; ctx.fillStyle = soft; ctx.textAlign = "right"; ctx.textBaseline = "middle";
+  for (let v = lo; v <= hi + 1e-9; v += step) {                          // grid lines and labels
+    ctx.beginPath(); ctx.moveTo(padL, y(v)); ctx.lineTo(W - padR, y(v)); ctx.stroke();
+    ctx.fillText(num1(Math.round(v * 10) / 10), padL - 6, y(v));
+  }
+  ctx.textAlign = "center"; ctx.textBaseline = "alphabetic";            // time axis
+  const d0 = new Date(t0 * 1000);
+  if (opt.hours <= 24) {
+    const start = new Date(d0); start.setMinutes(0, 0, 0);
+    for (let tt = start.getTime() / 1000; tt <= t1; tt += 3600) {
+      const hr = new Date(tt * 1000).getHours();
+      if (tt >= t0 && hr % 6 === 0) ctx.fillText(String(hr).padStart(2, "0") + ":00", x(tt), Hh - 4);
+    }
+  } else {
+    const start = new Date(d0); start.setHours(24, 0, 0, 0);
+    for (let tt = start.getTime() / 1000; tt <= t1; tt += 86400)
+      ctx.fillText(new Date(tt * 1000).toLocaleDateString("de-DE", { weekday: "short" }), x(tt), Hh - 4);
+  }
+  // the curve: a gap of more than 4x the usual interval (min. 20 min) is not bridged
+  const gaps = []; for (let i = 1; i < pts.length; i++) gaps.push(pts[i].t - pts[i - 1].t);
+  const med = gaps.slice().sort((a, b) => a - b)[Math.floor(gaps.length / 2)] || 60;
+  const maxGap = Math.max(med * 4, 1200);
+  ctx.strokeStyle = ink; ctx.lineWidth = 2; ctx.lineJoin = "round"; ctx.lineCap = "round";
+  ctx.beginPath();
+  pts.forEach((p, i) => {
+    const px = x(p.t), py = y(p[key]);
+    if (i === 0 || p.t - pts[i - 1].t > maxGap) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  });
+  ctx.stroke();
+  const lp = pts[pts.length - 1];
+  ctx.fillStyle = ink; ctx.beginPath(); ctx.arc(x(lp.t), y(lp[key]), 3.5, 0, Math.PI * 2); ctx.fill();
+}
+
+/* ==========================================================================================
+   Requests and clipboard
+   ========================================================================================== */
+async function post(path, data, out, btn) {
+  if (btn) btn.disabled = true;
+  if (out) out.textContent = "…";
+  try {
+    const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" },
+                                  body: JSON.stringify(data || {}) });
+    const j = await r.json();
+    if (out) out.textContent = j.result || j.error || "";
+    return j;
+  } catch (e) {
+    if (out) out.textContent = "Keine Verbindung zur App: " + e.message;
+  } finally { if (btn) btn.disabled = false; }
+}
+// navigator.clipboard needs https; on the plain-http Pi address fall back to execCommand
+async function copyText(text, out) {
+  let ok = false;
+  try { if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(text); ok = true; } } catch (e) {}
+  if (!ok) {
+    const ta = document.createElement("textarea");
+    ta.value = text; ta.setAttribute("readonly", ""); ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta); ta.select();
+    try { ok = document.execCommand("copy"); } catch (e) {}
+    ta.remove();
+  }
+  out.textContent = ok ? "Kopiert." : "Kopieren ging nicht – bitte Text markieren und kopieren.";
+  setTimeout(() => { out.textContent = ""; }, 3000);
+}
+
+/* ==========================================================================================
+   Connection state in words, and which devices belong on top
+   ========================================================================================== */
+function connInfo(d) {
+  if (d.aktiv === false) return { cls: "off", short: "Ignoriert" };
+  if (d.connection === "verbunden" && d.authorized) return { cls: "on", short: "Verbunden" };
+  if (d.connection === "verbunden") return { cls: "busy", short: "Nicht gekoppelt" };
+  if (d.connection === "suche" || d.connection === "verbinde") return { cls: "busy", short: "Sucht …" };
+  return { cls: "off", short: "Keine Verbindung" };
+}
+// On top: connected and pinned ("fest zugeordnet") devices; if none of those exists, the last active ones,
+// so that a weekend-house Sense that went silent is still shown with its last values.
+function isTop(d, anyLive) {
+  if (d.aktiv === false) return false;
+  if (d.connection === "verbunden" || d.fest) return true;
+  return !anyLive && !!d.last_ts;
+}
+
+/* ==========================================================================================
+   Building the views (once per device) and wiring the buttons
+   ========================================================================================== */
+function makeView(d) {
+  const place = $("tpl-place").content.firstElementChild.cloneNode(true);
+  const tech = $("tpl-tech").content.firstElementChild.cloneNode(true);
+  const v = { place, tech, hours: 24, lastLogN: 0 };
+  const id = d.id;
+  for (const b of place.querySelectorAll(".seg2 button")) {
+    b.onclick = () => {
+      v.hours = +b.dataset.h;
+      for (const o of place.querySelectorAll(".seg2 button")) o.setAttribute("aria-pressed", o === b);
+      if (LAST) renderAll(LAST);
+    };
+  }
+  place.querySelector(".ack").onclick = (e) => post("/api/waechter/quittieren", { id }, null, e.target);
+  place.querySelector(".b-measure").onclick = (e) => post("/api/sync", { id }, null, e.currentTarget);
+
+  const q = (s) => tech.querySelector(s), out = q(".r-act");
+  q(".dev-name").value = d.name;
+  q(".dev-name").addEventListener("change", (e) => post("/api/rename", { id, name: e.target.value }, out));
+  q(".dev-name").addEventListener("keydown", (e) => { if (e.key === "Enter") e.target.blur(); });
+  q(".b-sync").onclick = (e) => post("/api/sync", { id }, q(".r-sync"), e.target);
+  q(".b-beep").onclick = (e) => post("/api/beep", { id }, out, e.target);
+  q(".b-batt").onclick = (e) => post("/api/battery", { id }, out, e.target);
+  q(".b-alarm").onclick = (e) => post("/api/alarm", { id, melody: +q(".a-mel").value, seconds: +q(".a-sec").value }, out, e.target);
+  q(".b-noise").onclick = (e) => post("/api/noise", { id, on: e.target.dataset.next === "1" }, out, e.target);
+  q(".b-chem").onclick = (e) => post("/api/chem", { id, on: e.target.dataset.next === "1" }, out, e.target);
+  const pair = (e) => post("/api/pair", { id }, out, e.target);
+  q(".b-pair").onclick = pair;
+  q(".b-pair2").onclick = (e) => {
+    if (confirm("Neu koppeln? Das klappt nur, wenn der Sense vorher zurückgesetzt wurde (LED blau).")) pair(e);
+  };
+  q(".b-repair").onclick = (e) => post("/api/repair_movement", { id }, q(".r-repair"), e.target);
+  q(".b-forget").onclick = (e) => {
+    if (confirm(q(".dev-name").value + " aus der Liste entfernen? Taucht er wieder auf, wird er neu aufgenommen."))
+      post("/api/forget", { id }, q(".r-off"), e.target);
+  };
+  q(".b-forget2").onclick = q(".b-forget").onclick;
+  q(".b-fixed").onchange = (e) => post("/api/fixed", { id, on: e.target.checked }, out);
+  q(".b-fixed-off").onchange = (e) => post("/api/fixed", { id, on: e.target.checked }, q(".r-off"));
+  q(".b-copy").onclick = () => {
+    const lines = [...q(".log").children].map((x) => x.textContent.replace(/^(\d\d:\d\d:\d\d)/, "$1  "));
+    copyText(q(".dev-name").value + "\n" + lines.reverse().join("\n"), q(".r-copy"));
+  };
+  const ss = q(".s-sens");
+  const none = document.createElement("option"); none.value = ""; none.textContent = "unbekannt – bitte wählen"; ss.appendChild(none);
+  for (const l of SENS) { const o = document.createElement("option"); o.value = l.percent; o.textContent = l.label; ss.appendChild(o); }
+  ss.onchange = () => { if (ss.value !== "") post("/api/sensitivity", { id, percent: +ss.value }, q(".r-sens"), ss); };
+  q(".m-custom").onclick = (e) => post("/api/mode", { id, mode: "eigene", seconds: +q(".m-sec").value }, q(".m-out"), e.target);
+  for (const m of MODES) {
+    const b = document.createElement("button");
+    b.dataset.mode = m.key;
+    const t = document.createElement("span"); t.textContent = m.label;
+    const s = document.createElement("small");
+    s.textContent = "alle " + fmtSec(m.timer) + (m.chem ? ", mit CO2" : "") + (m.laerm ? ", mit Lärm" : "");
+    b.append(t, s);
+    b.onclick = () => post("/api/mode", { id, mode: m.key }, q(".m-out"), b);
+    q(".m-seg").appendChild(b);
+  }
+  return v;
+}
+
+/* ==========================================================================================
+   Rendering one place: verdict bar, tiles, charts
+   ========================================================================================== */
+function renderPlace(v, d) {
+  const p = v.place, q = (s) => p.querySelector(s);
+  const V = verdict(d);
+  p.className = "place state-" + V.state;
+  q(".sym").innerHTML = SYMBOLS[V.state];
+  q(".name").textContent = d.name;
+  const c = connInfo(d);
+  q(".chip").className = "chip " + c.cls;
+  q(".chip-text").textContent = c.short;
+  q(".devhead .batt").textContent = d.battery != null ? "Batterie " + d.battery + " %" : "";
+  q(".ack").hidden = !V.ack;
+  q(".headline").textContent = V.head;
+  q(".explain").textContent = V.text;
+  q(".when").textContent = d.last_ts
+    ? "Zuletzt gemessen " + ago(d.last_ts) + ", um " + clock(d.last_ts) + " Uhr."
+    : (d.connection === "verbunden" ? "Verbunden, warte auf die erste Messung." : "Noch nicht verbunden.");
+  const live = d.connection === "verbunden" && d.authorized;
+  const mb = q(".b-measure");
+  mb.hidden = !live;
+  mb.classList.toggle("spin", !!d.syncing);
+  const csv = "/api/csv?id=" + encodeURIComponent(d.id);
+  q(".dl-link").href = csv; q(".dl-icon").href = csv;
+
+  const L = d.last || {}, H = d.history || [], A = (ALERTS && ALERTS.alarme) || {};
+  const empty = !d.last && !H.length;
+  q(".readings").hidden = empty; q(".dl-icon").hidden = empty;
+  q(".vbtns").hidden = !live && empty;            // no buttons to show: drop the divider too
+  if (empty) return V;
+
+  // the two big tiles
+  q(".n-temp").textContent = typeof L.temperatur === "number" ? num1(L.temperatur) : "–";
+  q(".n-hum").textContent = typeof L.luftfeuchte === "number" ? num(L.luftfeuchte) : "–";
+  q(".wt-temp").textContent = cap(rate("temperatur", L.temperatur));
+  q(".wt-hum").textContent = cap(rate("luftfeuchte", L.luftfeuchte));
+  q(".f-temp").textContent = [dayRange(H, "temperatur", "°C"), trend(H, "temperatur", "°C", 0.5)].filter(Boolean).join(", ");
+  q(".f-hum").textContent = [dayRange(H, "luftfeuchte", "%"), trend(H, "luftfeuchte", "%", 2)].filter(Boolean).join(", ");
+
+  // the small tiles; CO2/TVOC are meaningless while the gas sensor warms up (0 = preparing, 400 = start value)
+  const S = d.settings || {};
+  const noiseOn = S.laerm ? S.laerm.an : null, chemOn = S.chem ? S.chem.an : null;
+  const setTile = (cls, val, unitCls, unitOn, word) => {
+    q(".t-" + cls).textContent = val;
+    if (unitCls) q(".u-" + unitCls).hidden = !unitOn;
+    q(".w-" + cls).textContent = word;
+  };
+  setTile("lux", typeof L.helligkeit === "number" ? num(L.helligkeit) : "–", null, true, cap(rate("helligkeit", L.helligkeit)));
+  if (noiseOn === false) setTile("noise", "Aus", "noise", false, "");
+  else setTile("noise", typeof L.laerm === "number" ? num(L.laerm) : "–", "noise", true, cap(rate("laerm", L.laerm)));
+  const moving = d.moving === true || (d.moving == null && L.bewegt);
+  q(".t-move").innerHTML = '<span class="dotmove' + (moving ? "" : " still") + '"></span>' + (moving ? "Bewegt" : "Liegt still");
+  q(".w-move").textContent = "";
+  setTile("press", typeof L.luftdruck === "number" ? num(L.luftdruck) : "–", null, true,
+          typeof L.luftdruck === "number" ? num(L.luftdruck / 1013.25, 3) + " atm" : "");
+  const real = chemOn !== false && L.co2 > 0 && L.co2 !== 400;
+  for (const [cls, key, value] of [["co2", "co2", L.co2], ["tvoc", "tvoc", L.tvoc]]) {
+    if (chemOn === false) setTile(cls, "Aus", cls, false, "");
+    else if (!L.co2) setTile(cls, "…", cls, false, "Bereitet vor");
+    else if (L.co2 === 400) setTile(cls, "…", cls, false, "Startet");
+    else setTile(cls, num(value), cls, true, real ? cap(rate(key, value)) : "");
+  }
+
+  // charts
+  q(".l-temp").textContent = A.temperatur_min != null
+    ? "Blau hinterlegt: unter deiner Grenze von " + num1(A.temperatur_min) + " °C" : "Keine Temperaturgrenze eingestellt";
+  q(".l-hum").textContent = A.luftfeuchte_max != null
+    ? "Blau hinterlegt: über deiner Grenze von " + num(A.luftfeuchte_max) + " %" : "Keine Feuchtegrenze eingestellt";
+  drawChart(q(".c-temp"), H, "temperatur", { hours: v.hours, limit: A.temperatur_min, zone: "below",
+            zoneColor: css("--ice-zone"), near: 8, minSpan: 4 });
+  drawChart(q(".c-hum"), H, "luftfeuchte", { hours: v.hours, limit: A.luftfeuchte_max, zone: "above",
+            zoneColor: css("--rain-zone"), near: 20, minSpan: 10 });
+  return V;
+}
+
+/* ==========================================================================================
+   Rendering one device card in the settings. Returns true if the user needs to act (pairing).
+   ========================================================================================== */
+function renderTech(v, d) {
+  const t = v.tech, q = (s) => t.querySelector(s);
+  if (document.activeElement !== q(".dev-name")) q(".dev-name").value = d.name;
+  const c = connInfo(d);
+  q(".conn").textContent = c.short;
+  q(".badge").className = "badge " + c.cls;
+  t.classList.toggle("is-on", d.connection === "verbunden" && d.authorized && d.aktiv !== false);
+  q(".b-fixed").checked = !!d.fest;
+  q(".b-fixed-off").checked = !!d.fest;
+  q(".off-text").textContent = d.aktiv === false
+    ? "Wird ignoriert, weil ein anderer Sense fest zugeordnet ist."
+    : d.connection === "verbunden" && !d.authorized
+    ? "Verbunden, aber noch nicht gekoppelt. Die Einstellungen erscheinen nach dem Koppeln."
+    : "Nicht verbunden" + (d.last_ts ? " – zuletzt gemessen " + ago(d.last_ts) + "." : ".") +
+      " Die Einstellungen erscheinen, sobald er wieder verbunden ist.";
+  q(".batt").textContent = d.battery != null ? "Batterie " + d.battery + " %" : "";
+  q(".meta").textContent = [d.device && d.device.mac ? "MAC " + d.device.mac : "",
+                            d.device && d.device.firmware ? "Firmware " + d.device.firmware : ""].filter(Boolean).join(", ");
+  // pairing banner
+  const banner = q(".banner"), sw = q(".swatch"), bt = q(".btext"), bp = q(".b-pair");
+  let msg = null, showBtn = false, color = null;
+  if (d.pairing === "warte auf Knopf") {
+    msg = "Der Sense blinkt jetzt in mehreren Farben. Drück den Knopf oben am Sense, wenn er " +
+          d.pair_color + " zeigt (" + (LOOKS[d.pair_color] || "") + ").";
+    color = SWATCH[d.pair_color];
+  } else if (d.pairing === "angefordert") {
+    msg = "Koppeln läuft, warte auf den Sense …";
+  } else if (d.pairing && d.pairing !== "fertig" && !d.authorized) {
+    msg = "Koppeln: " + d.pairing; showBtn = true;
+  } else if (d.connection === "verbunden" && !d.authorized && d.status != null) {
+    msg = "Dieser Sense ist nicht mit der App gekoppelt. Falls er noch mit der alten App verbunden war, " +
+          "zuerst zurücksetzen (USB an, ab, Knopf drücken, bis die LED blau ist).";
+    showBtn = true;
+  }
+  banner.hidden = !msg; bt.textContent = msg || ""; bp.hidden = !showBtn;
+  sw.hidden = !color; if (color) sw.style.background = color;
+  if (d.last) q(".f-raw").textContent = d.last.roh || "–";
+  // sensor switches
+  const S = d.settings || {};
+  for (const [key, cls, label] of [["laerm", "noise", "Lärmsensor"], ["chem", "chem", "CO2/VOC-Sensor"]]) {
+    const st = S[key], on = st && st.an;
+    q(".b-" + cls).dataset.next = on ? "0" : "1";
+    q(".b-" + cls).textContent = label + (on ? " ausschalten" : " einschalten");
+    q(".sw-" + cls).textContent = st ? (on ? "an" : "aus") + " seit " + st.zeit : "Zustand unbekannt";
+  }
+  const se = q(".s-sens");
+  if (document.activeElement !== se) se.value = S.empfindlichkeit ? String(S.empfindlichkeit.prozent) : "";
+  // measurement interval
+  const M = S.modus, T = S.timer;
+  const label = M ? (M.name === "eigene" ? "eigenes Intervall" : ((MODES.find((m) => m.key === M.name) || {}).label || M.name)) : null;
+  q(".m-state").textContent = "Messintervall: " + (T ? "alle " + fmtSec(T.sekunden) : "unbekannt") +
+                              (label ? " (" + label + ", gesetzt " + M.zeit + ")" : "");
+  for (const b of q(".m-seg").children) b.classList.toggle("active", !!M && b.dataset.mode === M.name);
+  const bs = q(".b-sync");
+  if (d.syncing) { bs.disabled = true; bs.textContent = "Messe …"; }
+  else if (bs.textContent !== "Jetzt messen") { bs.disabled = false; bs.textContent = "Jetzt messen"; }
+  // log: only append new lines (each entry carries a running number n)
+  const log = q(".log");
+  for (const e of (d.log || []).filter((e) => e.n > v.lastLogN)) {
+    const div = document.createElement("div");
+    const ts = document.createElement("span"); ts.className = "t"; ts.textContent = e.t;
+    div.append(ts, document.createTextNode(e.text));
+    log.prepend(div);
+    v.lastLogN = e.n;
+  }
+  while (log.childNodes.length > 300) log.removeChild(log.lastChild);
+  return !!msg;
+}
+
+/* ==========================================================================================
+   Notifications (ntfy) settings
+   ========================================================================================== */
+function renderAlerts(A) {
+  if (!A) return;
+  $("title").textContent = A.ort || "Sense";
+  document.title = A.ort || "Sense";
+  const st = $("al-status");
+  if (!A.alarme.aktiv) { st.textContent = "Benachrichtigungen sind ausgeschaltet."; st.className = "note status-bad"; }
+  else if (!A.ntfy.thema) { st.textContent = "Noch kein ntfy-Thema eingetragen. Bis dahin kommen keine Nachrichten aufs Handy."; st.className = "note status-bad"; }
+  else { st.textContent = "Nachrichten gehen an das ntfy-Thema „" + A.ntfy.thema + "“."; st.className = "note status-ok"; }
+  if (!alertsFilled) {               // fill the form once, then leave the user's edits alone
+    alertsFilled = true;
+    const val = (x) => (x === null || x === undefined) ? "" : x;
+    $("al-ort").value = A.ort || "";
+    $("al-server").value = A.ntfy.server || "";
+    $("al-thema").value = A.ntfy.thema || "";
+    $("al-token").value = A.ntfy.token || "";
+    $("al-tmin").value = val(A.alarme.temperatur_min);
+    $("al-tmax").value = val(A.alarme.temperatur_max);
+    $("al-hmax").value = val(A.alarme.luftfeuchte_max);
+    $("al-silent").value = val(A.alarme.funkstille_minuten);
+    $("al-batt").value = val(A.alarme.batterie_min);
+    $("al-remind").value = val(A.alarme.erinnerung_stunden);
+    $("al-hb").value = A.lebenszeichen_url || "";
+    $("al-on").checked = !!A.alarme.aktiv;
+  }
+  const log = $("al-log");
+  log.innerHTML = "";
+  if (A.lebenszeichen) { const x = document.createElement("div"); x.textContent = "Lebenszeichen: " + A.lebenszeichen; log.appendChild(x); }
+  for (const e of (A.log || []).slice().reverse()) { const x = document.createElement("div"); x.textContent = e.t + "  " + e.text; log.appendChild(x); }
+}
+$("al-save").onclick = (e) => post("/api/alerts/config", {
+  ort: $("al-ort").value, lebenszeichen_url: $("al-hb").value,
+  ntfy: { server: $("al-server").value, thema: $("al-thema").value, token: $("al-token").value },
+  alarme: { aktiv: $("al-on").checked, temperatur_min: $("al-tmin").value, temperatur_max: $("al-tmax").value,
+            luftfeuchte_max: $("al-hmax").value, funkstille_minuten: $("al-silent").value,
+            batterie_min: $("al-batt").value, erinnerung_stunden: $("al-remind").value } }, $("al-out"), e.target)
+  .then(() => fetch("/api/state").then((r) => r.json()).then(renderAll));
+$("al-test").onclick = (e) => post("/api/alerts/test", {}, $("al-out"), e.target);
+
+/* ==========================================================================================
+   Burglar alarm ("Alarmanlage"): arm switch in the app bar, options and learned baseline
+   ========================================================================================== */
+let waechterFilled = false;
+function renderWaechter(s, top) {
+  const W = (s.alerts && s.alerts.waechter) || {};
+  const armed = !!W.scharf;
+  $("arm").setAttribute("aria-pressed", armed);
+  $("arm-text").textContent = armed ? "Alarmanlage scharf" : "Alarmanlage aus";
+  if (!waechterFilled) {
+    waechterFilled = true;
+    $("w-laerm").checked = W.laerm !== false; $("w-bew").checked = W.bewegung !== false; $("w-ton").checked = !!W.ton;
+  }
+  const box = $("w-devices"); box.innerHTML = "";
+  for (const d of top) {
+    const w = d.waechter; if (!w) continue;
+    const r = document.createElement("div"); r.className = "wrow";
+    const b = document.createElement("b"); b.textContent = d.name;
+    const l = document.createElement("span"); const n = w.laerm || {};
+    l.textContent = n.lernt ? "Lärm: lernt noch (" + n.n + " von " + n.noetig + " Messungen)"
+      : "Lärm: normal etwa " + n.normal + " dB, Alarm ab " + n.grenze + " dB (gelernt aus " +
+        (n.quelle === "leeres Haus" ? "Zeiten mit scharfer Anlage" : "allen Messungen der letzten 7 Tage") + ")";
+    const m = document.createElement("span");
+    m.textContent = "Bewegung: sonst " + num1(w.bewegungen_pro_tag) + "× am Tag" +
+                    (w.bewegungen_pro_tag < 3 ? " – jede Bewegung wird gemeldet" : " – nur zusammen mit Lärm");
+    r.append(b, l, m); box.appendChild(r);
+  }
+}
+$("arm").onclick = (e) => {
+  const on = $("arm").getAttribute("aria-pressed") !== "true";
+  post("/api/waechter", { scharf: on }, null, e.currentTarget).then(() => fetch("/api/state").then((r) => r.json()).then(renderAll));
+};
+for (const [idx, key] of [["w-laerm", "laerm"], ["w-bew", "bewegung"], ["w-ton", "ton"]])
+  $(idx).onchange = (e) => post("/api/waechter", { [key]: e.target.checked }, $("w-out"));
+
+/* ==========================================================================================
+   Whole page
+   ========================================================================================== */
+function renderAll(s) {
+  LAST = s;
+  if (!MODES.length && s.modes) MODES = s.modes;
+  if (!SENS.length && s.sensitivity_levels) SENS = s.sensitivity_levels;
+  NOW = s.now; ALERTS = s.alerts;
+  renderAlerts(s.alerts);
+  const places = $("places"), techs = $("tech-devices"), offList = $("tech-off-list");
+  if (s.devices.length && places.querySelector(":scope > .when")) places.innerHTML = "";
+  const sel = $("dev-select"), keep = sel.value;
+  sel.innerHTML = "";
+  const anyLive = s.devices.some((d) => d.aktiv !== false && (d.connection === "verbunden" || d.fest));
+  const top = s.devices.filter((d) => isTop(d, anyLive));
+  const others = s.devices.filter((d) => !isTop(d, anyLive));
+  let needsAction = false;
+  for (const d of s.devices) {
+    if (!views[d.id]) views[d.id] = makeView(d);
+    const v = views[d.id];
+    const shown = top.includes(d);
+    if (shown && v.place.parentNode !== places) places.appendChild(v.place);
+    v.place.hidden = !shown;
+    const home = d.connection === "verbunden" && d.aktiv !== false ? techs : offList;
+    if (v.tech.parentNode !== home) home.appendChild(v.tech);
+    if (shown) renderPlace(v, d);
+    needsAction = (renderTech(v, d) && d.aktiv !== false) || needsAction;
+    if (d.connection === "verbunden" && d.aktiv !== false) {
+      const o = document.createElement("option"); o.value = d.id; o.textContent = d.name; sel.appendChild(o);
+    }
+  }
+  for (const id of Object.keys(views)) {                 // devices removed with "Aus der Liste entfernen"
+    if (!s.devices.some((d) => d.id === id)) { views[id].place.remove(); views[id].tech.remove(); delete views[id]; }
+  }
+  // inactive devices: one compact line each, collapsed
+  $("others").hidden = !others.length;
+  $("others-sum").textContent = others.length === 1 ? "1 weiterer Sense, gerade nicht verbunden"
+                                                     : others.length + " weitere Sense, gerade nicht verbunden";
+  const ol = $("others-list"); ol.innerHTML = "";
+  for (const d of others) {
+    const r = document.createElement("div"); r.className = "orow";
+    const b = document.createElement("b"); b.textContent = d.name;
+    const st = document.createElement("span"); st.textContent = connInfo(d).short;
+    const ls = document.createElement("span");
+    ls.textContent = d.last_ts ? "zuletzt gemessen " + ago(d.last_ts) + " (" + num1(d.last.temperatur) + " °C, " +
+                                 num(d.last.luftfeuchte) + " %)" : "noch keine Messung";
+    r.append(b, st, ls); ol.appendChild(r);
+  }
+  const offN = offList.children.length;
+  $("tech-off").hidden = !offN;
+  $("tech-off-sum").textContent = offN === 1 ? "1 Sense nicht verbunden" : offN + " Sense nicht verbunden";
+  if (keep) sel.value = keep;
+  renderWaechter(s, top);
+  // app bar subtitle, as in the original: "Aktualisiert gerade eben"
+  const newest = Math.max(0, ...top.map((d) => d.last_ts || 0));
+  const sub = $("sub");
+  sub.textContent = "";
+  if (!s.devices.length) sub.textContent = "Suche nach dem Sense …";
+  else if (!newest) sub.textContent = "Noch keine Messung";
+  else { sub.append("Aktualisiert "); const b = document.createElement("b"); b.textContent = ago(newest); sub.append(b); }
+  $("tech-hint").textContent = needsAction ? "– hier ist etwas zu tun" : "";
+  if (needsAction && !$("tech").dataset.autoOpened) { $("tech").open = true; $("tech").dataset.autoOpened = "1"; }
+  $("version").textContent = "MicroBot Sense App, Version " + s.version;
+}
+
+async function poll() {
+  try { renderAll(await (await fetch("/api/state")).json()); }
+  catch (e) { $("sub").textContent = "Die App antwortet nicht. Läuft sense_app.py noch?"; }
+  setTimeout(poll, 3000);
+}
+$("btn-send").onclick = (e) => post("/api/command",
+  { id: $("dev-select").value, endpoint: $("ep").value, body: $("body").value }, $("send-result"), e.target);
+window.addEventListener("resize", () => { if (LAST) renderAll(LAST); });
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { if (LAST) renderAll(LAST); });
+poll();
+</script>
+</body>
+</html>
