@@ -130,4 +130,4 @@ from a hobby sensor is no replacement for a real one.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE) © 2026 Subliminal Society
