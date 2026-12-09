@@ -49,7 +49,7 @@ import time
 import urllib.request
 from collections import deque
 
-APP_VERSION = "0.14"
+APP_VERSION = "0.15"
 CHAR_UUID = "00002a89-0000-1000-8000-00805f9b34fb"
 PORT_DEFAULT = 8765
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -332,6 +332,9 @@ class Sense:
         self.status = None
         self.device = {}
         self.battery = None
+        # battery readings [(time, percent)], kept to spot an unusually fast drop
+        self.battery_log = deque(hub.known.get(address, {}).get("batterie_verlauf", []) if hub and getattr(hub, "known", None) else [],
+                                 maxlen=200)
         self.last = None
         self.last_time = None
         self.history = deque(maxlen=12000)     # enough for 7 days at a 1-minute interval
@@ -348,6 +351,22 @@ class Sense:
         self.last_ts = None              # time of the last measurement (for the "no data" alert)
         self.started = time.time()
         self.alerts = {}                 # rule -> {"aktiv", "seit", "gesendet", "text"}
+
+    def set_battery(self, pct):
+        """Stores a battery reading; one sample per hour (or on change) goes into battery_log."""
+        self.battery = pct
+        now = round(time.time())
+        if not self.battery_log or self.battery_log[-1][1] != pct or now - self.battery_log[-1][0] > 3600:
+            self.battery_log.append((now, pct))
+            if self.hub:
+                self.hub.remember(self)
+
+    def battery_drop(self, hours=48):
+        """Percentage points lost within the last `hours` (highest reading in the window minus the current one)."""
+        if self.battery is None:
+            return 0
+        recent = [p for t, p in self.battery_log if time.time() - t < hours * 3600]
+        return max(recent + [self.battery]) - self.battery
 
     # ----- UI state
     def add_log(self, text):
@@ -462,7 +481,7 @@ class Sense:
             return
         if m.endpoint == EP_BATTERY:
             if m.data:
-                self.battery = m.data[0]
+                self.set_battery(m.data[0])
             extra = f", Rohwert {int.from_bytes(m.data[4:6], 'little')}" if len(m.data) >= 6 else ""
             self.add_log(f"Batterie: {self.battery} %{extra}")
             return
@@ -517,7 +536,7 @@ class Sense:
         self.device = info
         self.status = info.get("status")
         if "batterie" in info:
-            self.battery = info["batterie"]
+            self.set_battery(info["batterie"])
         ok = self.status == 1
         self.authorized = ok
         self.add_log(f"Anmeldung: Status {self.status} "
@@ -595,7 +614,14 @@ class Sense:
                 worker = asyncio.create_task(self.process_outbox(gone))
                 # The on-device history (0x0007) is not queried: firmware 1.3.8 returns nothing there, not even
                 # after 16 h without a connection.
+                battery_asked = time.time()        # the login answer already carried the battery level
                 while not gone.is_set():
+                    if time.time() - battery_asked > 6 * 3600:     # ask again every 6 h on a long connection
+                        battery_asked = time.time()
+                        try:
+                            await self.send_command(EP_BATTERY)
+                        except Exception as e:
+                            self.add_log(f"Batterie-Abfrage fehlgeschlagen: {e}")
                     if not self.wanted():
                         self.add_log("Nicht mehr zugeordnet – trenne die Verbindung")
                         break
@@ -1038,6 +1064,8 @@ class Hub:
             entry["mac"] = dev.device["mac"]
         if dev.movements:
             entry["bewegungen"] = list(dev.movements)[-300:]
+        if dev.battery_log:
+            entry["batterie_verlauf"] = [list(x) for x in dev.battery_log]
         save_known(self.known)
 
     def rename(self, address, name):
@@ -1095,7 +1123,8 @@ DEFAULT_CONFIG = {
         "temperatur_max": None,      # °C, optional
         "luftfeuchte_max": 75,       # %, above: damp or water coming in?
         "funkstille_minuten": 120,   # no measurement for this long -> alert
-        "batterie_min": 20,          # %
+        "batterie_min": 20,          # %, alert at or below
+        "batterie_abfall": 10,       # percentage points lost within 48 h -> alert
         "erinnerung_stunden": 12,    # repeat while an alert is active (0 = never)
     },
     # burglar alarm ("Wächter"): learns what is normal and reports clear deviations
@@ -1282,9 +1311,17 @@ class Alerter:
                                  "Messungen kommen wieder an")
         if a.get("batterie_min") is not None and dev.battery is not None:
             lim = float(a["batterie_min"])
-            active = dev.battery < lim if not prev("batterie") else dev.battery < lim + 5
+            active = dev.battery <= lim if not prev("batterie") else dev.battery < lim + 5
             out["batterie"] = (active, f"Batterie nur noch {dev.battery} % – bitte laden",
                                f"Batterie wieder bei {dev.battery} %")
+        if a.get("batterie_abfall") and dev.battery is not None:
+            # A Sense normally loses a few percent per week. Losing this much within 48 h means something
+            # drains it (e.g. a sensor left in real-time mode, or a failing battery).
+            lim, drop = float(a["batterie_abfall"]), dev.battery_drop(48)
+            active = drop >= lim if not prev("batterie_schnell") else drop >= lim / 2
+            out["batterie_schnell"] = (active, f"Batterie sinkt ungewöhnlich schnell: {drop} Prozentpunkte in 48 Stunden, "
+                                               f"jetzt {dev.battery} %",
+                                       f"Batterie sinkt nicht mehr ungewöhnlich schnell (jetzt {dev.battery} %)")
         return out
 
     async def check(self):
@@ -1300,9 +1337,9 @@ class Alerter:
             for rule, (active, text, ok_text) in self.rules(dev, now).items():
                 st = dev.alerts.setdefault(rule, {"aktiv": False, "seit": None, "gesendet": 0, "text": ""})
                 st["text"] = text
-                prio = 3 if rule == "batterie" else 5
+                prio = 3 if rule.startswith("batterie") else 5
                 tag = {"kalt": "snowflake", "warm": "fire", "feucht": "droplet",
-                       "funkstille": "warning", "batterie": "battery"}[rule]
+                       "funkstille": "warning", "batterie": "battery", "batterie_schnell": "battery"}[rule]
                 if active and not st["aktiv"]:
                     st.update(aktiv=True, seit=dt.datetime.now().strftime("%d.%m. %H:%M"), gesendet=now)
                     dev.add_log(f"ALARM: {text}")

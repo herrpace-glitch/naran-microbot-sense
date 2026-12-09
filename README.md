@@ -25,7 +25,7 @@ I need to drive there?** Everything else the sensor measures is shown below that
 - Every measurement is appended to a CSV file per device, downloadable from the dashboard.
 - Power modes like the original app, or your own measuring interval.
 - Switch the noise and CO2/VOC sensors, set movement sensitivity, play the buzzer.
-- Push notifications through [ntfy](https://ntfy.sh): frost, high humidity, no data, low battery.
+- Push notifications through [ntfy](https://ntfy.sh): frost, high humidity, no data, battery at 20 % or dropping unusually fast (asked every 6 h).
 - Optional heartbeat to [healthchecks.io](https://healthchecks.io), so you hear about it when the Pi itself goes offline.
 - A simple burglar alarm ("Alarmanlage"): it learns the normal noise level and how often the sensor
   moves, and alerts on clear deviations. It can also sound the buzzer on the Sense.

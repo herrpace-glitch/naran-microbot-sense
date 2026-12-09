@@ -75,8 +75,9 @@
          padding: 7px 14px 7px 11px; display: inline-flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 650;
          background: rgba(255, 255, 255, .18); color: #fff; }
   .arm i { width: 11px; height: 11px; border-radius: 50%; background: rgba(255, 255, 255, .55); }
-  .arm[aria-pressed="true"] { background: #fff; color: var(--ink); }
-  .arm[aria-pressed="true"] i { background: var(--alarm); box-shadow: 0 0 0 4px rgba(226, 77, 77, .22); }
+  /* armed: solid red with white text, readable on the teal bar and in dark mode */
+  .arm[aria-pressed="true"] { background: #D93F3F; color: #fff; box-shadow: none; }
+  .arm[aria-pressed="true"] i { background: #fff; box-shadow: 0 0 0 4px rgba(255, 255, 255, .3); }
   .wrap { max-width: 920px; margin: 0 auto; padding: 46px 18px 60px; }
 
   /* ------------------------------------------------------------------ one place (= one Sense) */
@@ -323,7 +324,8 @@
           <label>Melden über … °C (leer = nie)<input id="al-tmax" type="number" step="0.5"></label>
           <label>Melden über … % Luftfeuchte<input id="al-hmax" type="number"></label>
           <label>Melden, wenn … Minuten nichts kommt<input id="al-silent" type="number"></label>
-          <label>Melden unter … % Batterie<input id="al-batt" type="number"></label>
+          <label>Melden bei … % Batterie oder weniger<input id="al-batt" type="number"></label>
+          <label>Melden, wenn die Batterie in 48 h um … Prozentpunkte fällt<input id="al-bdrop" type="number"></label>
           <label>Erinnern alle … Stunden (0 = nie)<input id="al-remind" type="number"></label>
           <h3>Versand</h3>
           <label>Name des Orts<input id="al-ort"></label>
@@ -631,6 +633,10 @@ function verdict(d) {
           "Vielleicht kommt Wasser herein. Nachsehen lohnt sich." };
   if (warm) return { state: "wet", head: "Es ist sehr warm.",
     text: num1(t) + " °C, deine Grenze liegt bei " + num1(A.temperatur_max) + " °C." };
+  if (!(d.connection === "verbunden" && d.authorized))
+    return { state: "wait", head: "Verbinde mit dem Sense …",
+      text: "Zuletzt war alles in Ordnung (" + ago(d.last_ts) + "). Das aktuelle Ergebnis steht hier, " +
+            "sobald die Verbindung steht." };
   return { state: "ok", head: "Alles in Ordnung.",
     text: "Warm genug und trocken – kein Grund hinzufahren." };
 }
@@ -860,7 +866,7 @@ function makeView(d) {
 /* ==========================================================================================
    Rendering one place: verdict bar, tiles, charts
    ========================================================================================== */
-function renderPlace(v, d) {
+function renderPlace(v, d, single) {
   const p = v.place, q = (s) => p.querySelector(s);
   const V = verdict(d);
   p.className = "place state-" + V.state;
@@ -869,7 +875,13 @@ function renderPlace(v, d) {
   const c = connInfo(d);
   q(".chip").className = "chip " + c.cls;
   q(".chip-text").textContent = c.short;
-  q(".devhead .batt").textContent = d.battery != null ? "Batterie " + d.battery + " %" : "";
+  // Keep the head quiet: the name only with several devices, connection and battery only when they matter
+  const A0 = (ALERTS && ALERTS.alarme) || {};
+  const battLow = d.battery != null && d.battery <= (A0.batterie_min != null ? +A0.batterie_min : 20) + 10;
+  q(".name").hidden = single;
+  q(".chip").hidden = V.state === "ok";
+  q(".devhead .batt").textContent = d.battery != null && (V.state !== "ok" || battLow) ? "Batterie " + d.battery + " %" : "";
+  q(".devhead").hidden = single && V.state === "ok" && !battLow;
   q(".ack").hidden = !V.ack;
   q(".headline").textContent = V.head;
   q(".explain").textContent = V.text;
@@ -1028,6 +1040,7 @@ function renderAlerts(A) {
     $("al-hmax").value = val(A.alarme.luftfeuchte_max);
     $("al-silent").value = val(A.alarme.funkstille_minuten);
     $("al-batt").value = val(A.alarme.batterie_min);
+    $("al-bdrop").value = val(A.alarme.batterie_abfall);
     $("al-remind").value = val(A.alarme.erinnerung_stunden);
     $("al-hb").value = A.lebenszeichen_url || "";
     $("al-on").checked = !!A.alarme.aktiv;
@@ -1042,7 +1055,7 @@ $("al-save").onclick = (e) => post("/api/alerts/config", {
   ntfy: { server: $("al-server").value, thema: $("al-thema").value, token: $("al-token").value },
   alarme: { aktiv: $("al-on").checked, temperatur_min: $("al-tmin").value, temperatur_max: $("al-tmax").value,
             luftfeuchte_max: $("al-hmax").value, funkstille_minuten: $("al-silent").value,
-            batterie_min: $("al-batt").value, erinnerung_stunden: $("al-remind").value } }, $("al-out"), e.target)
+            batterie_min: $("al-batt").value, batterie_abfall: $("al-bdrop").value, erinnerung_stunden: $("al-remind").value } }, $("al-out"), e.target)
   .then(() => fetch("/api/state").then((r) => r.json()).then(renderAll));
 $("al-test").onclick = (e) => post("/api/alerts/test", {}, $("al-out"), e.target);
 
@@ -1106,7 +1119,7 @@ function renderAll(s) {
     v.place.hidden = !shown;
     const home = d.connection === "verbunden" && d.aktiv !== false ? techs : offList;
     if (v.tech.parentNode !== home) home.appendChild(v.tech);
-    if (shown) renderPlace(v, d);
+    if (shown) renderPlace(v, d, top.length === 1);
     needsAction = (renderTech(v, d) && d.aktiv !== false) || needsAction;
     if (d.connection === "verbunden" && d.aktiv !== false) {
       const o = document.createElement("option"); o.value = d.id; o.textContent = d.name; sel.appendChild(o);
@@ -1116,7 +1129,10 @@ function renderAll(s) {
     if (!s.devices.some((d) => d.id === id)) { views[id].place.remove(); views[id].tech.remove(); delete views[id]; }
   }
   // inactive devices: one compact line each, collapsed
-  $("others").hidden = !others.length;
+  // Only one Sense in use and the others silent for more than a day: don't show them on the main page at all
+  // (they stay listed under Einstellungen -> Geräte -> Nicht verbunden).
+  const soloDay = top.length === 1 && others.every((d) => !d.last_ts || NOW - d.last_ts > 86400);
+  $("others").hidden = !others.length || soloDay;
   $("others-sum").textContent = others.length === 1 ? "1 weiterer Sense, gerade nicht verbunden"
                                                      : others.length + " weitere Sense, gerade nicht verbunden";
   const ol = $("others-list"); ol.innerHTML = "";
